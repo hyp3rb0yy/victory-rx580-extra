@@ -1757,70 +1757,77 @@ pub fn vehicle_seat() -> VehicleSeat {
     seat
 }
 
-/// Installs the native mouse camera hook if `VICTORY_NATIVE_MOUSE != "0"`.
+/// Installs the native mouse camera hook (when `VICTORY_NATIVE_MOUSE != "0"`)
+/// and map camera hooks (when native mouse or PlayStation touchpad map pan/zoom is enabled).
 ///
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(base: usize) {
-    if !gameinput::native_mouse_enabled() {
+    let native_mouse = gameinput::native_mouse_enabled();
+    let touchpad_map = gameinput::playstation_touchpad_map_enabled();
+    if !native_mouse && !touchpad_map {
         tracing::info!("native mouse aiming disabled (VICTORY_NATIVE_MOUSE=0)");
         return;
     }
-    let stub = match callhook::after_stub(look_returned) {
-        Ok(stub) => stub,
-        Err(e) => {
-            tracing::warn!(error = %e, "native mouse hook not installed: after_stub failed");
-            return;
-        }
-    };
-    AFTER.store(stub, Ordering::Relaxed);
     BASE.store(base, Ordering::Release);
-    // SAFETY: caller's promise; `hook_entry` validates the exact 8-byte prologue.
-    match unsafe { callhook::hook_entry(base + LOOK_PULL, &LOOK_PULL_PROLOGUE, look_entered) } {
-        Ok(()) => tracing::info!(
-            at = format_args!("{:#x}", PREFERRED + LOOK_PULL),
-            sens = gameinput::mouse_sensitivity(),
-            invert_y = gameinput::mouse_invert_y(),
-            "native mouse camera hook installed (auto-releases on Map/Menu/F1; Weapon Wheel uses mouse stick; F9 toggle; [/] sens)"
-        ),
-        Err(e) => {
-            BASE.store(0, Ordering::Release);
-            tracing::warn!(
-                error = %e,
-                found = ?bytes(base, LOOK_PULL, LOOK_PULL_PROLOGUE.len()),
-                "native mouse camera hook skipped: prologue at 0x140e4e3d0 differs (another title/build?)"
-            );
-            return;
-        }
-    }
-
-    match callhook::after_stub(auto_center_after) {
-        Ok(ac_stub) => {
-            AUTO_CENTER_AFTER.store(ac_stub, Ordering::Relaxed);
-            // SAFETY: caller's promise; `redirect_call` verifies the 5-byte `call rel32` target.
-            match unsafe {
-                callhook::redirect_call(
-                    base + AUTO_CENTER_CALL_SITE,
-                    base + AUTO_CENTER_TARGET,
-                    auto_center_before,
-                )
-            } {
-                Ok(()) => tracing::info!(
-                    site = format_args!("{:#x}", PREFERRED + AUTO_CENTER_CALL_SITE),
-                    target = format_args!("{:#x}", PREFERRED + AUTO_CENTER_TARGET),
-                    disabled = vehicle_auto_center_disabled(),
-                    "vehicle camera auto-center hook installed (F8 / F1 toggle)"
-                ),
-                Err(e) => tracing::warn!(
+    if native_mouse {
+        let stub = match callhook::after_stub(look_returned) {
+            Ok(stub) => stub,
+            Err(e) => {
+                tracing::warn!(error = %e, "native mouse hook not installed: after_stub failed");
+                return;
+            }
+        };
+        AFTER.store(stub, Ordering::Relaxed);
+        // SAFETY: caller's promise; `hook_entry` validates the exact 8-byte prologue.
+        match unsafe { callhook::hook_entry(base + LOOK_PULL, &LOOK_PULL_PROLOGUE, look_entered) } {
+            Ok(()) => tracing::info!(
+                at = format_args!("{:#x}", PREFERRED + LOOK_PULL),
+                sens = gameinput::mouse_sensitivity(),
+                invert_y = gameinput::mouse_invert_y(),
+                "native mouse camera hook installed (auto-releases on Map/Menu/F1; Weapon Wheel uses mouse stick; F9 toggle; [/] sens)"
+            ),
+            Err(e) => {
+                BASE.store(0, Ordering::Release);
+                tracing::warn!(
                     error = %e,
-                    "vehicle camera auto-center hook skipped: call site at 0x1407c5ee1 differs"
-                ),
+                    found = ?bytes(base, LOOK_PULL, LOOK_PULL_PROLOGUE.len()),
+                    "native mouse camera hook skipped: prologue at 0x140e4e3d0 differs (another title/build?)"
+                );
+                return;
             }
         }
-        Err(e) => tracing::warn!(
-            error = %e,
-            "vehicle camera auto-center hook skipped: after_stub failed"
-        ),
+
+        match callhook::after_stub(auto_center_after) {
+            Ok(ac_stub) => {
+                AUTO_CENTER_AFTER.store(ac_stub, Ordering::Relaxed);
+                // SAFETY: caller's promise; `redirect_call` verifies the 5-byte `call rel32` target.
+                match unsafe {
+                    callhook::redirect_call(
+                        base + AUTO_CENTER_CALL_SITE,
+                        base + AUTO_CENTER_TARGET,
+                        auto_center_before,
+                    )
+                } {
+                    Ok(()) => tracing::info!(
+                        site = format_args!("{:#x}", PREFERRED + AUTO_CENTER_CALL_SITE),
+                        target = format_args!("{:#x}", PREFERRED + AUTO_CENTER_TARGET),
+                        disabled = vehicle_auto_center_disabled(),
+                        "vehicle camera auto-center hook installed (F8 / F1 toggle)"
+                    ),
+                    Err(e) => tracing::warn!(
+                        error = %e,
+                        "vehicle camera auto-center hook skipped: call site at 0x1407c5ee1 differs"
+                    ),
+                }
+            }
+            Err(e) => tracing::warn!(
+                error = %e,
+                "vehicle camera auto-center hook skipped: after_stub failed"
+            ),
+        }
+    } else {
+        tracing::info!("native mouse aiming disabled; installing world map hooks for PlayStation touchpad");
     }
 
     // SAFETY: caller's promise; `hook_entry` validates the exact 8-byte prologue.
@@ -1915,7 +1922,7 @@ pub unsafe fn install(base: usize) {
                             && bytes(base, MAP_MGR_RESET_IDLE, MAP_MGR_RESET_IDLE_PROLOGUE.len())
                                 == MAP_MGR_RESET_IDLE_PROLOGUE;
                         MAP_HELPERS_OK.store(helpers_ok, Ordering::Release);
-                        let cursor_retain_ok = if helpers_ok {
+                        let cursor_retain_ok = if native_mouse && helpers_ok {
                             // SAFETY: `MAP_CENTER_CURSOR_SITE` is a verified `call MAP_SET_CURSOR_NORM` site.
                             match unsafe {
                                 callhook::redirect_call(
@@ -1967,6 +1974,9 @@ pub unsafe fn install(base: usize) {
         );
     }
 
+    if !native_mouse {
+        return;
+    }
     let fwui_ok = bytes(base, FWUI_GET_BOUNDS, FWUI_GET_BOUNDS_PROLOGUE.len())
         == FWUI_GET_BOUNDS_PROLOGUE
         && bytes(base, FWUI_IS_FOCUSABLE_1, FWUI_IS_FOCUSABLE_1_PROLOGUE.len())

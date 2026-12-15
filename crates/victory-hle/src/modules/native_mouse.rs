@@ -848,6 +848,64 @@ fn clear_map_inputs() {
     *lock(&MAP_DRAG_STEP) = None;
 }
 
+const TOUCHPAD_MAP_PX: f32 = 1280.0;
+
+fn accumulate_touchpad_drag(slot: &mut Option<MapDragStep>, dnx: f32, dny: f32) {
+    if !dnx.is_finite() || !dny.is_finite() || (dnx == 0.0 && dny == 0.0) {
+        return;
+    }
+    let dx_px = (dnx * TOUCHPAD_MAP_PX).round() as i32;
+    let dy_px = (dny * TOUCHPAD_MAP_PX).round() as i32;
+    match slot.as_mut() {
+        Some(s) => {
+            s.cur_norm[0] = (s.cur_norm[0] + dnx).clamp(0.05, 0.95);
+            s.cur_norm[1] = (s.cur_norm[1] + dny).clamp(0.15, 0.95);
+            s.dx_px = s.dx_px.saturating_add(dx_px);
+            s.dy_px = s.dy_px.saturating_add(dy_px);
+        }
+        None => {
+            *slot = Some(MapDragStep {
+                prev_norm: [0.5, 0.5],
+                cur_norm: [(0.5 + dnx).clamp(0.05, 0.95), (0.5 + dny).clamp(0.15, 0.95)],
+                dx_px,
+                dy_px,
+            });
+        }
+    }
+}
+
+/// Queues a PlayStation capacitive touchpad pan delta (in normalized viewport
+/// units) for the active world map camera.
+#[cfg(windows)]
+pub(super) fn on_touchpad_drag(dnx: f32, dny: f32) {
+    if !crate::mousehook::is_map_active() {
+        return;
+    }
+    if !dnx.is_finite() || !dny.is_finite() || (dnx == 0.0 && dny == 0.0) {
+        return;
+    }
+    // Keep the centered gamepad reticle active instead of a stale mouse corner.
+    MAP_MOUSE_CURSOR_ACTIVE.store(false, Ordering::Relaxed);
+    UI_CURSOR_NX_BITS.store(HALF_F32_BITS, Ordering::Relaxed);
+    UI_CURSOR_NY_BITS.store(HALF_F32_BITS, Ordering::Relaxed);
+    accumulate_touchpad_drag(&mut lock(&MAP_DRAG_STEP), dnx, dny);
+}
+
+/// Queues a PlayStation capacitive touchpad pinch-zoom delta (in `WM_MOUSEWHEEL`
+/// units, 120 = 1 notch) pivoted around screen center on the active world map.
+#[cfg(windows)]
+pub(super) fn on_touchpad_zoom(delta: i32) {
+    if delta == 0 || !crate::mousehook::is_map_active() {
+        return;
+    }
+    MAP_MOUSE_CURSOR_ACTIVE.store(false, Ordering::Relaxed);
+    UI_CURSOR_NX_BITS.store(HALF_F32_BITS, Ordering::Relaxed);
+    UI_CURSOR_NY_BITS.store(HALF_F32_BITS, Ordering::Relaxed);
+    if crate::mousehook::map_zoom_hook_active() {
+        MAP_ZOOM_WHEEL_DELTA.fetch_add(delta, Ordering::Relaxed);
+    }
+}
+
 pub fn adjust_mouse_sensitivity(factor: f32) -> f32 {
     let current = mouse_sensitivity();
     let next = (current * factor).clamp(MIN_MOUSE_SENS, MAX_MOUSE_SENS);
@@ -1873,5 +1931,27 @@ mod tests {
         assert!(!should_capture_mouse(true, true, true, true));
         assert!(!should_capture_mouse(true, false, true, false));
         assert!(!should_capture_mouse(false, true, true, false));
+    }
+
+    #[test]
+    fn touchpad_drag_accumulates_across_reports_and_clamps_to_safe_viewport() {
+        let mut slot = None;
+        accumulate_touchpad_drag(&mut slot, 0.1, -0.05);
+        accumulate_touchpad_drag(&mut slot, 0.15, -0.05);
+        let step = slot.expect("drag queued");
+        assert_eq!(step.prev_norm, [0.5, 0.5]);
+        assert!((step.cur_norm[0] - 0.75).abs() < 1e-5);
+        assert!((step.cur_norm[1] - 0.40).abs() < 1e-5);
+        assert_eq!(step.dx_px, 320);
+        assert_eq!(step.dy_px, -128);
+
+        // Extreme drags clamp inside clamp_drag_ray_pair's safe viewport bounds.
+        accumulate_touchpad_drag(&mut slot, 5.0, -5.0);
+        let clamped = slot.unwrap();
+        assert_eq!(clamped.cur_norm, [0.95, 0.15]);
+
+        // Non-finite or zero deltas are ignored.
+        accumulate_touchpad_drag(&mut slot, f32::NAN, 0.1);
+        assert_eq!(slot.unwrap().cur_norm, [0.95, 0.15]);
     }
 }

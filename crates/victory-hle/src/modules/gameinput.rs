@@ -31,6 +31,142 @@ pub(super) mod mnk;
 mod native_mouse;
 pub use native_mouse::*;
 
+#[path = "gameinput/haptics.rs"]
+mod haptics;
+#[path = "gameinput/playstation.rs"]
+mod playstation;
+#[path = "gameinput/ps5_trigger.rs"]
+mod ps5_trigger;
+#[cfg(any(windows, test))]
+#[path = "gameinput/touchpad.rs"]
+mod touchpad;
+
+/// Whether a PlayStation pad (DualSense, DualSense Edge, or DualShock 4) is connected over HID.
+pub fn playstation_pad_present() -> bool {
+    playstation::is_connected_or_present()
+}
+
+/// Whether PlayStation capacitive touchpad world-map navigation should keep
+/// the `mousehook` map camera hooks installed even under `VICTORY_CONTROLS=pad`.
+pub(crate) fn playstation_touchpad_map_enabled() -> bool {
+    playstation::touchpad_map_enabled()
+}
+
+/// Stops rumble and releases DualSense adaptive trigger resistance on all open
+/// PlayStation pads before process exit.
+pub fn stop_playstation_rumble() -> bool {
+    #[cfg(windows)]
+    {
+        playstation::stop_rumble()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Whether an XInput pad is in any of the four slots right now.
+#[cfg(windows)]
+pub fn xinput_pad_present() -> bool {
+    any_xinput_connected()
+}
+
+#[cfg(not(windows))]
+pub fn xinput_pad_present() -> bool {
+    false
+}
+
+/// Installs the DualSense adaptive-trigger, R2 vehicle notch, PS5 rumble curve,
+/// dynamic lightbar, and USB PadHaptics audio hooks, and registers a console
+/// control handler so Ctrl+C / console close releases active triggers cleanly.
+pub fn install_dualsense_triggers() {
+    #[cfg(windows)]
+    {
+        playstation::install_hook();
+        haptics::install();
+        install_console_ctrl_handler();
+    }
+}
+
+/// Updates the DualSense LED light bar colour live (`None` or `"dynamic"` returns
+/// control to the title's live light bar).
+pub fn set_dualsense_lightbar(spec: Option<&str>) {
+    playstation::set_live_lightbar(spec);
+}
+
+/// Toggles USB PadHaptics live when the mixer hook is active.
+pub fn set_dualsense_haptics(mode: &str) -> bool {
+    #[cfg(windows)]
+    {
+        haptics::set_live_mode(mode)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = mode;
+        false
+    }
+}
+
+/// Whether the PadHaptics mixer hook is installed for live toggling.
+pub fn dualsense_haptics_live() -> bool {
+    #[cfg(windows)]
+    {
+        haptics::is_hooked()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Updates the USB PadHaptics actuator gain live in dB.
+pub fn set_dualsense_haptics_gain_db(db: f32) {
+    haptics::set_gain_db(db);
+}
+
+/// Updates the DualSense adaptive trigger effect intensity live
+/// (`"strong"`, `"medium"`, `"weak"`, or `"off"`).
+pub fn set_dualsense_trigger_intensity(spec: &str) {
+    playstation::set_live_trigger_intensity(spec);
+}
+
+/// Releases DualSense adaptive triggers (`0x05`), stops rumble motors on all
+/// connected PlayStation and XInput pads, and stops USB PadHaptics streaming.
+/// Safe to call from any exit path (`lifecycle::end`, `kernel::exit`, crashes).
+pub fn shutdown() {
+    #[cfg(windows)]
+    {
+        haptics::stop();
+        playstation::stop_rumble();
+        host::stop_xinput_rumble();
+    }
+}
+
+#[cfg(windows)]
+fn install_console_ctrl_handler() {
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetConsoleCtrlHandler(
+            handler: Option<unsafe extern "system" fn(u32) -> i32>,
+            add: i32,
+        ) -> i32;
+    }
+    unsafe extern "system" fn on_ctrl(ctrl_type: u32) -> i32 {
+        // CTRL_C_EVENT (0), CTRL_BREAK_EVENT (1), CTRL_CLOSE_EVENT (2).
+        if ctrl_type <= 2 {
+            shutdown();
+        }
+        0 // FALSE: continue to default handler after pads are released.
+    }
+    INSTALLED.call_once(|| {
+        // SAFETY: valid process-lifetime console control handler.
+        unsafe {
+            SetConsoleCtrlHandler(Some(on_ctrl), 1);
+        }
+    });
+}
+
 /// The documented errors.
 pub const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;
 pub const DEVICE_NOT_FOUND: HRESULT = 0x838A_0002_u32 as i32;
@@ -175,11 +311,11 @@ pub(crate) fn pads_only() -> bool {
     !cfg!(test) && controls() == Controls::Pad
 }
 
-/// Tracks whether the most recent active input came from keyboard/mouse (`true`) or an XInput
-/// pad (`false`). Seeded on first check from whether an XInput pad is connected at startup.
+/// Tracks whether the most recent active input came from keyboard/mouse (`true`) or a
+/// gamepad (`false`). Seeded on first check from whether an XInput or PlayStation pad is connected.
 static LAST_INPUT_IS_KEYBOARD: LazyLock<AtomicBool> = LazyLock::new(|| {
     #[cfg(windows)]
-    let initial = !any_xinput_connected();
+    let initial = !(any_xinput_connected() || playstation_pad_present());
     #[cfg(not(windows))]
     let initial = true;
     AtomicBool::new(initial)
@@ -210,25 +346,40 @@ pub(crate) fn note_input_source(keyboard: bool) {
     LAST_INPUT_IS_KEYBOARD.store(keyboard, Ordering::Relaxed);
 }
 
-/// Whether keyboard key caps should currently be shown in button prompts.
+/// Returns the button prompt style that should currently be displayed.
 ///
-/// Honors `VICTORY_PROMPTS=keys|gamepad` as an explicit override; otherwise follows
-/// `VICTORY_CONTROLS` (`keyboard` -> always keys, `pad` -> always Xbox, `auto` -> last input used).
-pub fn should_show_key_prompts() -> bool {
+/// Honors `VICTORY_PROMPTS` (`playstation|ps|dualsense|keys|keyboard|1|xbox|0|gamepad|pad`);
+/// otherwise follows `VICTORY_CONTROLS` (`keyboard` -> `KeyCaps`, `pad` -> `PlayStation` if
+/// connected else Xbox `None`, `auto` -> last input used).
+pub fn active_prompt_style() -> Option<victory_game::prompts::Style> {
+    use victory_game::prompts::Style;
     match std::env::var("VICTORY_PROMPTS")
         .ok()
         .map(|v| v.trim().to_ascii_lowercase())
         .as_deref()
     {
-        Some("keys" | "keyboard" | "1") => return true,
-        Some("gamepad" | "pad" | "xbox" | "0") => return false,
+        Some("playstation" | "ps" | "dualsense") => return Some(Style::PlayStation),
+        Some("keys" | "keycaps" | "keyboard" | "kb" | "1") => return Some(Style::KeyCaps),
+        Some("xbox" | "0") => return None,
+        Some("gamepad" | "pad") => return playstation_pad_present().then_some(Style::PlayStation),
         _ => {}
     }
     match controls() {
-        Controls::Keyboard => true,
-        Controls::Pad => false,
-        Controls::Auto => LAST_INPUT_IS_KEYBOARD.load(Ordering::Relaxed),
+        Controls::Keyboard => Some(Style::KeyCaps),
+        Controls::Pad => playstation_pad_present().then_some(Style::PlayStation),
+        Controls::Auto => {
+            if LAST_INPUT_IS_KEYBOARD.load(Ordering::Relaxed) {
+                Some(Style::KeyCaps)
+            } else {
+                playstation_pad_present().then_some(Style::PlayStation)
+            }
+        }
     }
+}
+
+/// Whether keyboard key caps should currently be shown in button prompts.
+pub fn should_show_key_prompts() -> bool {
+    active_prompt_style() == Some(victory_game::prompts::Style::KeyCaps)
 }
 
 /// Initializes `bindings.ini` (creating the default file if absent) and returns its path.
@@ -553,8 +704,14 @@ impl Device {
             id,
             root_id: id,
             supported_input: kind(index),
-            // Low and high frequency.
-            rumble_motors: if index <= FALLBACK { 0x3 } else { 0 },
+            // Low and high frequency, plus trigger motors when DualSense
+            // adaptive triggers are not explicitly disabled (allows late-connected
+            // PlayStation pads to receive trigger rumble fallback too).
+            rumble_motors: if index <= FALLBACK {
+                if playstation::hooks_enabled() { 0xF } else { 0x3 }
+            } else {
+                0
+            },
             ..Default::default()
         };
         Device {
@@ -1379,12 +1536,15 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     if device.index >= PADS && !(one_pad && device.index == FALLBACK) {
         return;
     }
-    let [low, high, ..] = if params.is_null() {
+    let [low, high, left_trigger, right_trigger] = if params.is_null() {
         [0.0; 4]
     } else {
         // SAFETY: checked non-null; four motor levels.
         unsafe { *params }
     };
+    if playstation::enabled() {
+        playstation::set_levels(left_trigger, right_trigger);
+    }
     let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
     let mut source = lock(&device.hub().source);
     if one_pad {
@@ -1605,42 +1765,107 @@ mod host {
         }
     }
 
+    /// Per host slot: an XInput pad was seen there on the last check.
+    static XINPUT_CONNECTED: [AtomicBool; PADS] = [const { AtomicBool::new(false) }; PADS];
+    /// Native PlayStation HID pad IDs currently assigned to each slot.
+    static PS_SLOT_IDS: [AtomicU64; PADS] = [const { AtomicU64::new(u64::MAX) }; PADS];
+
+    fn ps_slot(slot: usize, id: u64) {
+        if PS_SLOT_IDS[slot].load(Ordering::Relaxed) != id {
+            PS_SLOT_IDS[slot].store(id, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn playstation_refresh(cache: &mut Vec<(u64, PadState)>) {
+        if super::playstation::mode() == super::playstation::Mode::Off {
+            cache.clear();
+        } else {
+            super::playstation::pads_into(cache);
+        }
+    }
+
+    pub(super) fn playstation_slot_taken(slot: usize) {
+        ps_slot(slot, u64::MAX);
+    }
+
+    pub(super) fn playstation_pad(slot: usize, cache: &[(u64, PadState)]) -> Option<PadState> {
+        if let Some((ps_id, ps_pad)) =
+            super::playstation::hid_for_slot(slot, cache, |i| PS_SLOT_IDS[i].load(Ordering::Relaxed))
+        {
+            ps_slot(slot, ps_id);
+            return Some(ps_pad);
+        }
+        ps_slot(slot, u64::MAX);
+        None
+    }
+
+    pub(super) fn playstation_rumble(slot: usize, low: u16, high: u16) -> bool {
+        let ps_id = PS_SLOT_IDS[slot].load(Ordering::Relaxed);
+        if ps_id == u64::MAX {
+            return false;
+        }
+        super::playstation::rumble(ps_id, low, high);
+        true
+    }
+
+    /// Stops motors on any connected XInput pad on exit (idempotent; no-op when
+    /// no XInput slot was marked connected).
+    pub(super) fn stop_xinput_rumble() {
+        let zero = XINPUT_VIBRATION {
+            wLeftMotorSpeed: 0,
+            wRightMotorSpeed: 0,
+        };
+        for (slot, connected) in XINPUT_CONNECTED.iter().enumerate() {
+            if connected.swap(false, Ordering::AcqRel) {
+                // SAFETY: plain struct; an empty slot just fails.
+                unsafe { XInputSetState(slot as u32, &zero) };
+            }
+        }
+    }
+
     #[derive(Default)]
     pub(super) struct Host {
         empty_until: [Option<Instant>; PADS],
         keyboard: keyboard::Keyboard,
+        ps_cache: Vec<(u64, PadState)>,
     }
 
     impl Source for Host {
         fn pad(&mut self, slot: usize) -> Option<PadState> {
-            // In `VICTORY_CONTROLS=keyboard` mode, ignore XInput pads.
-            // In `auto` and `pad` modes, XInput always stays active alongside MnK (`d346bcdf`).
+            // In `VICTORY_CONTROLS=keyboard` mode, ignore gamepads.
+            // In `auto` and `pad` modes, gamepads always stay active alongside MnK (`d346bcdf`).
             if super::controls() == super::Controls::Keyboard {
                 return None;
             }
-            if self.empty_until[slot].is_some_and(|until| Instant::now() < until) {
-                return None;
-            }
-            let mut state = XINPUT_STATE::default();
-            // SAFETY: room for the state.
-            if unsafe { XInputGetState(slot as u32, &mut state) } != 0 {
-                self.empty_until[slot] = Some(Instant::now() + EMPTY_SLOT_RECHECK);
-                return None;
-            }
-            self.empty_until[slot] = None;
-            #[allow(unused_mut)]
-            let mut pad = convert(&state.Gamepad);
-            #[cfg(feature = "diagnostics")]
             if slot == 0 {
-                for vk in scripted() {
-                    if let Some(&(_, button)) =
-                        super::FALLBACK_BUTTONS.iter().find(|(key, _)| *key == vk)
-                    {
-                        pad.buttons |= button;
-                    }
-                }
+                playstation_refresh(&mut self.ps_cache);
             }
-            Some(pad)
+            if self.empty_until[slot].is_none_or(|until| Instant::now() >= until) {
+                let mut state = XINPUT_STATE::default();
+                // SAFETY: room for the state.
+                if unsafe { XInputGetState(slot as u32, &mut state) } == 0 {
+                    self.empty_until[slot] = None;
+                    XINPUT_CONNECTED[slot].store(true, Ordering::Relaxed);
+                    playstation_slot_taken(slot);
+                    #[allow(unused_mut)]
+                    let mut pad = convert(&state.Gamepad);
+                    #[cfg(feature = "diagnostics")]
+                    if slot == 0 {
+                        for vk in scripted() {
+                            if let Some(&(_, button)) =
+                                super::FALLBACK_BUTTONS.iter().find(|(key, _)| *key == vk)
+                            {
+                                pad.buttons |= button;
+                            }
+                        }
+                    }
+                    return Some(pad);
+                }
+                XINPUT_CONNECTED[slot].store(false, Ordering::Relaxed);
+                self.empty_until[slot] = Some(Instant::now() + EMPTY_SLOT_RECHECK);
+            }
+            // Fall back to native PlayStation HID pads (DualSense / DualShock 4) in empty slots.
+            playstation_pad(slot, &self.ps_cache)
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
@@ -1684,6 +1909,9 @@ mod host {
 
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
             if super::controls() == super::Controls::Keyboard {
+                return;
+            }
+            if playstation_rumble(slot, low, high) {
                 return;
             }
             let speeds = XINPUT_VIBRATION {

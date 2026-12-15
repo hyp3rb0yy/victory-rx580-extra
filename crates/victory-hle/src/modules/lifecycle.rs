@@ -682,6 +682,7 @@ pub fn wait_for_previous() {
 }
 
 fn end() {
+    super::gameinput::shutdown();
     // Compiled host pipelines kept for the next run.
     #[cfg(windows)]
     victory_gpu::pipeline::save_pipeline_cache();

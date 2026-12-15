@@ -28,8 +28,11 @@ mod console_insn;
 mod crash;
 #[cfg(windows)]
 pub mod descriptor_sites;
+#[cfg(windows)]
+mod detour;
 pub mod frame_rate;
 pub mod prepare;
+pub mod ps5_rumble;
 pub(crate) mod publish;
 #[cfg(windows)]
 pub mod recomp;
@@ -45,6 +48,7 @@ mod threads;
 mod thunks;
 #[cfg(windows)]
 mod tls;
+pub mod vehicle_notch;
 #[cfg(windows)]
 pub mod write_sites;
 #[cfg(windows)]

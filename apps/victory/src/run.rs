@@ -252,6 +252,7 @@ pub fn run(
             println!("bindings       {}", bindings.display());
         }
         setup_button_prompts(&image, build);
+        victory_hle::modules::gameinput::install_dualsense_triggers();
     }
     if execute {
         let size = image.info().size_of_image as usize;
@@ -375,6 +376,7 @@ pub fn run(
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
+    victory_hle::modules::gameinput::shutdown();
     victory_hle::known_pipelines::flush();
     #[cfg(windows)]
     victory_loader::recomp::log_summary();
@@ -383,12 +385,14 @@ pub fn run(
 }
 
 /// Installs the GFx button-prompt hook according to `VICTORY_CONTROLS` (`auto|pad|keyboard`)
-/// and optional `VICTORY_PROMPTS` (`keys|gamepad`).
+/// and optional `VICTORY_PROMPTS` (`auto|playstation|ps|dualsense|keys|xbox|gamepad`).
 ///
-/// - `pad` (or `VICTORY_PROMPTS=gamepad`): hook is not placed; Xbox pictures stay untouched.
-/// - `keyboard` (or `VICTORY_PROMPTS=keys`): hook always serves keyboard key caps.
-/// - `auto` (default): hook is placed with a live check against the most recently used input
-///   device (keyboard when no XInput pad is connected, Xbox when a pad is active).
+/// - `VICTORY_PROMPTS=xbox` (or `0`): hook is not placed; Xbox pictures stay untouched.
+/// - `VICTORY_PROMPTS=playstation` (or `ps`, `dualsense`): hook serves PlayStation symbols.
+/// - `VICTORY_PROMPTS=keys` (or `keyboard`, `1`): hook serves keyboard key caps.
+/// - `auto` (default): hook is placed with a live check against the active input device
+///   (PlayStation symbols when a DualSense/DS4 is active, key caps for keyboard/mouse,
+///   and Xbox pictures for an XInput controller).
 ///
 /// When `bindings.ini` is active, its bound keys (`LMB`, `RMB`, `F`, `Shift`, etc.) are fed
 /// to `victory_game::prompts::use_bound_keys` so key caps match the active PC layout.
@@ -397,27 +401,19 @@ fn setup_button_prompts(
     image: &victory_loader::LoadedImage,
     build: Option<&victory_game::KnownBuild>,
 ) {
+    use victory_game::prompts::Style;
     use victory_hle::modules::gameinput::{self, Controls};
 
     let explicit_override = std::env::var("VICTORY_PROMPTS")
         .ok()
         .map(|v| v.trim().to_ascii_lowercase());
-    let force_gamepad = matches!(
-        explicit_override.as_deref(),
-        Some("gamepad" | "pad" | "xbox" | "0")
-    );
-    let force_keys = matches!(
-        explicit_override.as_deref(),
-        Some("keys" | "keyboard" | "1")
-    );
-
-    if force_gamepad || (!force_keys && gameinput::controls() == Controls::Pad) {
-        println!("prompts        gamepad pictures (VICTORY_CONTROLS=pad / VICTORY_PROMPTS=gamepad)");
+    if matches!(explicit_override.as_deref(), Some("xbox" | "0")) {
+        println!("prompts        Xbox pictures (VICTORY_PROMPTS=xbox)");
         return;
     }
 
     let Some(build) = build else {
-        println!("prompts        gamepad pictures: keyboard prompts require a known build");
+        println!("prompts        gamepad pictures: custom prompts require a known build");
         return;
     };
 
@@ -426,19 +422,33 @@ fn setup_button_prompts(
         println!("prompts        bound keys loaded from bindings.ini");
     }
 
-    victory_game::prompts::hook::set_enabled_check(gameinput::should_show_key_prompts);
+    let initial_style = gameinput::active_prompt_style();
+    victory_game::prompts::hook::set_style_check(gameinput::active_prompt_style);
 
     // SAFETY: the original executable's BLAKE3 matched this build; the mapped image is bound
     // and no title thread is running yet.
-    match unsafe { victory_game::prompts::hook::install(image, build.key_prompts) } {
+    match unsafe { victory_game::prompts::hook::install(image, build.key_prompts, initial_style) } {
         Ok(()) => {
-            let mode = match (force_keys, gameinput::controls()) {
-                (true, _) => "keyboard (forced via VICTORY_PROMPTS)",
-                (false, Controls::Keyboard) => "keyboard (VICTORY_CONTROLS=keyboard)",
-                (false, Controls::Auto) => "auto (follows active input: keyboard / XInput pad)",
-                (false, Controls::Pad) => "pad",
+            let style_desc = match initial_style {
+                Some(Style::PlayStation) => "PlayStation symbols",
+                Some(Style::KeyCaps) => "keyboard key caps",
+                None => "Xbox pictures",
             };
-            println!("prompts        hook placed ({mode})");
+            let mode = match explicit_override.as_deref() {
+                Some("playstation" | "ps" | "dualsense") => "forced PlayStation via VICTORY_PROMPTS",
+                Some("keys" | "keycaps" | "keyboard" | "kb" | "1") => {
+                    "forced keyboard via VICTORY_PROMPTS"
+                }
+                Some("gamepad" | "pad") => "gamepad (PlayStation if connected, else Xbox)",
+                _ => match gameinput::controls() {
+                    Controls::Keyboard => "VICTORY_CONTROLS=keyboard",
+                    Controls::Pad => "VICTORY_CONTROLS=pad",
+                    Controls::Auto => {
+                        "auto (follows active input: keyboard / PlayStation / XInput)"
+                    }
+                },
+            };
+            println!("prompts        hook placed ({style_desc}; {mode})");
         }
         Err(refused) => println!("prompts        gamepad pictures: {refused}"),
     }
